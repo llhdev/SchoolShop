@@ -59,9 +59,11 @@ export function paddleLinesToDocument(
   return { text: textLines.join('\n'), lines, width, height };
 }
 
-/** Web-only factory. Models are same-origin, pinned PP-OCRv5 English mobile
- * assets; receipt pixels are processed locally and never sent to an OCR API. */
-export async function createWebPaddleRecognizer(): Promise<PaddleRecognizer> {
+type WebPaddleService = import('ppu-paddle-ocr/web').PaddleOcrService;
+
+let webServicePromise: Promise<WebPaddleService> | undefined;
+
+async function initializeWebService(): Promise<WebPaddleService> {
   // Metro cannot parse onnxruntime-web's variable worker import. Load the
   // pinned, same-origin esbuild artifact instead; no remote code is executed.
   const load = new Function('url', 'return import(url)') as (
@@ -78,13 +80,35 @@ export async function createWebPaddleRecognizer(): Promise<PaddleRecognizer> {
     recognition: { minimumConfidence: 0, charactersDictionary: [] },
   });
   await service.initialize();
+  return service;
+}
+
+function getWebService(): Promise<WebPaddleService> {
+  if (!webServicePromise) {
+    webServicePromise = initializeWebService().catch((error) => {
+      webServicePromise = undefined;
+      throw error;
+    });
+  }
+  return webServicePromise;
+}
+
+/** Initialize the singleton while the shopper is still in the file picker. */
+export async function prewarmWebPaddleRecognizer(): Promise<void> {
+  await getWebService();
+}
+
+/** Web-only factory. Models are same-origin, pinned PP-OCRv5 English mobile
+ * assets; receipt pixels are processed locally and never sent to an OCR API.
+ * The service is shared and intentionally not destroyed per receipt. Web
+ * extraction is serialized in ocr.ts, so concurrent recognizes cannot race. */
+export async function createWebPaddleRecognizer(): Promise<PaddleRecognizer> {
+  const service = await getWebService();
   return {
     async recognize(image) {
       const result = await service.recognize(image, { flatten: false, noCache: true });
       return result.lines;
     },
-    async destroy() {
-      await service.destroy();
-    },
+    async destroy() {},
   };
 }

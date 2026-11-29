@@ -29,7 +29,6 @@ import { generateOrderCode } from '../../utils/orderCode';
 import { formatVariantLabel, getCartItemLineId, getUnitPrice } from '../../utils/variants';
 import { missingRequiredAnswers, selectedCheckoutOptions } from '../../utils/checkoutFields';
 import { formatPrice } from '../../utils/format';
-import { resizeImage } from '../../utils/images';
 import { uploadPaymentProof } from '../../services/images';
 import { fetchProducts } from '../../services/products';
 import {
@@ -395,6 +394,16 @@ export function CheckoutScreen() {
    *  order can be placed without waiting on a network upload at submit time.
    *  Web uses a hidden file input; native uses expo-image-picker. */
   async function pickProof(groupKey: string) {
+    const group = tenantGroups.find((g) => g.key === groupKey);
+    const verificationRequired = Boolean(group && isGroupVerificationRequired(group));
+    if (Platform.OS === 'web' && verificationRequired) {
+      // The picker gives us a free warm-up window: initialize the lazy OCR
+      // workers/models while the shopper chooses a screenshot.
+      void import('../../lib/ocr')
+        .then(({ prewarmReceiptOcr }) => prewarmReceiptOcr())
+        .catch(() => {});
+    }
+
     let localUri: string | null = null;
     if (Platform.OS === 'web') {
       const { pickImagesWeb } = await import('../../lib/image-web');
@@ -416,21 +425,24 @@ export function CheckoutScreen() {
     }
     if (!localUri) return;
 
+    // OCR starts on the ORIGINAL pixels immediately, concurrently with the
+    // upload. It does not wait for the slower 800px network copy. A failed
+    // upload abandons this read without changing the previous proof state.
+    const ocrPromise = verificationRequired && Platform.OS === 'web'
+      ? readReceiptReference(localUri, references[groupKey]?.provider)
+      : undefined;
+    void ocrPromise?.catch(() => {});
+
     setProofUploading((prev) => ({ ...prev, [groupKey]: true }));
     try {
-      const resized = await resizeImage(localUri, 800);
-      const url = await uploadPaymentProof(resized);
+      const url = await uploadPaymentProof(localUri);
       setProofsByTenant((prev) => ({ ...prev, [groupKey]: url }));
       // A new proof means a new payment: reset this shop's verification and
       // try to read the reference off the receipt. When verification is off
       // for this shop (global kill-switch or the shop's own flag), the proof
-      // alone satisfies it. OCR runs on the ORIGINAL full-resolution image —
-      // the 800px upload copy degrades small text enough to break provider
-      // detection (Tesseract is web-only, so the data-URI original is always
-      // available when OCR runs).
-      const group = tenantGroups.find((g) => g.key === groupKey);
-      if (group && isGroupVerificationRequired(group)) {
-        startVerification(groupKey, url, localUri);
+      // alone satisfies it.
+      if (verificationRequired) {
+        startVerification(groupKey, url, localUri, ocrPromise);
       } else {
         resetGroupVerification(groupKey);
       }
@@ -466,12 +478,22 @@ export function CheckoutScreen() {
     });
   }
 
+  async function readReceiptReference(imageUri: string, providerHint?: ShopReference['provider']) {
+    const { extractReceiptReference } = await import('../../lib/ocr');
+    return extractReceiptReference(imageUri, providerHint);
+  }
+
   /** Reset one shop's verification for a freshly uploaded proof, then read
    *  the reference off the receipt with OCR. Web only — Tesseract.js/PP-OCR
    *  need a DOM/wasm — so native shoppers get the manual input directly.
    *  Automatic verification requires QR or unambiguous two-engine agreement;
    *  other extracted values are confirmed by the shopper's Verify tap. */
-  function startVerification(groupKey: string, proofRef: string, imageUri: string) {
+  function startVerification(
+    groupKey: string,
+    proofRef: string,
+    imageUri: string,
+    readPromise?: ReturnType<typeof readReceiptReference>
+  ) {
     const key = newVerificationKey();
     verificationKeys.current[groupKey] = key;
     // Keep the previous "Paid via" choice across proof replacements — it
@@ -499,8 +521,7 @@ export function CheckoutScreen() {
     setVerifyStates((prev) => ({ ...prev, [groupKey]: 'reading' }));
     void (async () => {
       try {
-        const { extractReceiptReference } = await import('../../lib/ocr');
-        const ocr = await extractReceiptReference(imageUri, providerHint);
+        const ocr = await (readPromise ?? readReceiptReference(imageUri, providerHint));
         if (verificationKeys.current[groupKey] !== key) return;
         const next: ShopReference = {
           provider: ocr.provider ?? providerHint,

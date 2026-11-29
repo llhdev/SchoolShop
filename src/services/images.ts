@@ -223,20 +223,25 @@ export async function uploadPaymentProof(uri: string): Promise<string> {
   const anonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
   if (!supabaseUrl || !anonKey) throw new Error('Image storage is not configured.');
   const key = newFileName();
-  const resizedUri = await resizeImage(uri, 1200);
+  // Resize once and request the presigned URL concurrently. The checkout also
+  // starts OCR before calling us, so local reads overlap the R2 network PUT.
+  const signing = (async () => {
+    const response = await fetch(`${supabaseUrl}/functions/v1/r2-upload-sign`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: anonKey },
+      body: JSON.stringify({ action: 'sign-proof-upload', files: [{ key }] }),
+    });
+    const body = (await response.json().catch(() => null)) as
+      | { uploads?: { key: string; uploadUrl: string }[]; error?: string }
+      | null;
+    const upload = body?.uploads?.[0];
+    if (!response.ok || !upload) {
+      throw new Error(body?.error ?? `Could not prepare the upload (HTTP ${response.status}).`);
+    }
+    return upload;
+  })();
+  const [resizedUri, upload] = await Promise.all([resizeImage(uri, 800), signing]);
   const buffer = await imageToArrayBuffer(resizedUri);
-  const response = await fetch(`${supabaseUrl}/functions/v1/r2-upload-sign`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', apikey: anonKey },
-    body: JSON.stringify({ action: 'sign-proof-upload', files: [{ key }] }),
-  });
-  const body = (await response.json().catch(() => null)) as
-    | { uploads?: { key: string; uploadUrl: string }[]; error?: string }
-    | null;
-  const upload = body?.uploads?.[0];
-  if (!response.ok || !upload) {
-    throw new Error(body?.error ?? `Could not prepare the upload (HTTP ${response.status}).`);
-  }
   await putToR2(upload.uploadUrl, buffer, 'private, no-cache');
   return upload.key;
 }

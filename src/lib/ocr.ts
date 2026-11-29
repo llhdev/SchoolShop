@@ -871,29 +871,69 @@ function pixelsToPngBytes(pixels: Pixels): Promise<ArrayBuffer> {
   });
 }
 
-/**
- * Web entry point: read a receipt screenshot (data URI) and extract the
- * provider and transaction reference. See extractReceiptReferenceFromPixels.
- */
-export async function extractReceiptReference(
+let webWorkerPromise: Promise<OcrWorkerLike> | undefined;
+
+async function initializeWebWorker(): Promise<OcrWorkerLike> {
+  const { createWorker, OEM } = await import('tesseract.js');
+  const worker = await createWorker('eng', OEM.LSTM_ONLY, {
+    workerPath: WORKER_PATH,
+    corePath: CORE_PATH,
+    langPath: LANG_PATH,
+  });
+  // Hide terminate from the per-receipt pipeline: this worker is deliberately
+  // reused. Node benchmarks keep their existing per-suite lifecycle.
+  const compatible = worker as unknown as OcrWorkerLike;
+  return {
+    recognize: (image, options, output) => compatible.recognize(image, options, output),
+    setParameters: (params) => compatible.setParameters(params),
+  };
+}
+
+function getWebWorker(): Promise<OcrWorkerLike> {
+  if (!webWorkerPromise) {
+    webWorkerPromise = initializeWebWorker().catch((error) => {
+      webWorkerPromise = undefined;
+      throw error;
+    });
+  }
+  return webWorkerPromise;
+}
+
+/** Load both local OCR engines before a receipt arrives, without uploading
+ * any shopper data. Failed initialization is retryable on the next call. */
+export async function prewarmReceiptOcr(): Promise<void> {
+  await Promise.all([
+    import('jsqr'),
+    getWebWorker(),
+    import('./paddleOcr').then(({ prewarmWebPaddleRecognizer }) => prewarmWebPaddleRecognizer()),
+  ]);
+}
+
+// Tesseract's setParameters is worker-global. Serialize web receipts so two
+// shops cannot corrupt each other's refinement settings or saturate a phone
+// with concurrent WASM sessions. The singleton models stay warm between runs.
+let webOcrQueue: Promise<void> = Promise.resolve();
+
+/** Web entry point: read a receipt screenshot (data URI) and extract the
+ * provider and transaction reference. See extractReceiptReferenceFromPixels. */
+export function extractReceiptReference(
   dataUri: string,
   providerHint?: ReceiptProvider
 ): Promise<ReceiptOcrResult> {
-  const img = await loadImage(dataUri);
-  const pixels = imageToPixels(img);
-  const { default: jsQR } = await import('jsqr');
-  const { createWorker, OEM } = await import('tesseract.js');
-  return extractReceiptReferenceFromPixels(pixels, providerHint, {
-    jsQR,
-    encodeImage: pixelsToDataUri,
-    encodePaddleImage: pixelsToPngBytes,
-    createPaddleRecognizer: async () =>
-      (await import('./paddleOcr')).createWebPaddleRecognizer(),
-    createWorker: () =>
-      createWorker('eng', OEM.LSTM_ONLY, {
-        workerPath: WORKER_PATH,
-        corePath: CORE_PATH,
-        langPath: LANG_PATH,
-      }) as Promise<OcrWorkerLike>,
-  });
+  const run = async (): Promise<ReceiptOcrResult> => {
+    const img = await loadImage(dataUri);
+    const pixels = imageToPixels(img);
+    const { default: jsQR } = await import('jsqr');
+    return extractReceiptReferenceFromPixels(pixels, providerHint, {
+      jsQR,
+      encodeImage: pixelsToDataUri,
+      encodePaddleImage: pixelsToPngBytes,
+      createPaddleRecognizer: async () =>
+        (await import('./paddleOcr')).createWebPaddleRecognizer(),
+      createWorker: getWebWorker,
+    });
+  };
+  const result = webOcrQueue.then(run, run);
+  webOcrQueue = result.then(() => undefined, () => undefined);
+  return result;
 }
