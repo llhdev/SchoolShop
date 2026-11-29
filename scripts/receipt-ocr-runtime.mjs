@@ -12,7 +12,7 @@ const RUNTIME = path.join(ROOT, '.tmp-audit', 'receipt-runtime');
  * imports explicit so Node executes the same production parsing/arbitration. */
 export async function compileReceiptModules() {
   mkdirSync(RUNTIME, { recursive: true });
-  const names = ['ocr', 'paddleOcr', 'receiptCrops', 'receiptArbitration'];
+  const names = ['ocr', 'paddleOcr', 'receiptCrops', 'receiptArbitration', 'telebirrGlyphs'];
   for (const name of names) {
     const source = readFileSync(path.join(ROOT, 'src', 'lib', `${name}.ts`), 'utf8');
     const compiled = ts.transpileModule(source, {

@@ -20,27 +20,31 @@ function selectedReference(engine: EngineExtraction): string | undefined {
     : undefined;
 }
 
-function consensusResult(reference: string): TelebirrArbitrationResult {
+function consensusResult(
+  reference: string,
+  geometryResolved: ReadonlySet<string>
+): TelebirrArbitrationResult {
   return {
     provider: 'telebirr',
     reference,
     source: 'consensus',
     // Real proofs show both engines can make the same 0/O mistake. Agreement
-    // on other characters is automatic; these glyphs need a shopper glance.
-    requiresConfirmation: /[0O]/.test(reference),
+    // is automatic only when symbol geometry resolved every such character.
+    requiresConfirmation: /[0O]/.test(reference) && !geometryResolved.has(reference),
   };
 }
 
-/** The only automatic OCR outcome is exact agreement without a known 0/O
- * ambiguity. A shared strong candidate can rescue a parser that abstained,
+/** The only automatic OCR outcome is exact agreement without an unresolved
+ * 0/O ambiguity. A shared strong candidate can rescue a parser that abstained,
  * but two different selected references always stay manual. */
 export function arbitrateTelebirr(
   tesseract: EngineExtraction,
-  paddle: EngineExtraction
+  paddle: EngineExtraction,
+  geometryResolved: ReadonlySet<string> = new Set()
 ): TelebirrArbitrationResult {
   const tess = selectedReference(tesseract);
   const pp = selectedReference(paddle);
-  if (tess && pp && tess === pp) return consensusResult(tess);
+  if (tess && pp && tess === pp) return consensusResult(tess, geometryResolved);
   if (tess && pp && tess !== pp) {
     // There is no safe single value to prefill when independent readers pick
     // different IDs. Leave the field empty for manual entry instead.
@@ -65,7 +69,7 @@ export function arbitrateTelebirr(
     }))
     .sort((a, b) => b.score - a.score)[0];
   if (shared && (!tess || shared.reference === tess) && (!pp || shared.reference === pp)) {
-    return consensusResult(shared.reference);
+    return consensusResult(shared.reference, geometryResolved);
   }
 
   if (tess) {

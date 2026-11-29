@@ -19,13 +19,15 @@
  *      ones, strong per-provider shapes (D… 10 chars, FT… 12 chars) beat
  *      loose shapes, and tokens in a notification banner at the top of the
  *      image are distrusted.
- *   3. A refinement pass: candidate-bearing lines are cropped, upscaled 3x
+ *   3. Telebirr 0/O characters are resolved from Tesseract's per-symbol
+ *      width/height (capital O is wider); tiny/borderline boxes stay uncertain.
+ *   4. A refinement pass: candidate-bearing lines are cropped, upscaled 3x
  *      (bilinear) and re-read with an alphanumeric whitelist and single-line
  *      segmentation, fixing the 0/O, 1/I, 5/S misreads full-page OCR makes.
- *   4. Telebirr only: layout-specific reference regions are read independently
- *      by PP-OCRv5. Exact engine agreement may auto-verify; a single-engine
- *      value requires shopper confirmation and conflicting values stay manual.
- *      CBE keeps its existing OCR/QR behavior.
+ *   5. Telebirr only: layout-specific reference regions are read independently
+ *      by PP-OCRv5. Exact engine agreement may auto-verify once 0/O geometry
+ *      is resolved; a single-engine value requires shopper confirmation and
+ *      conflicting values stay manual. CBE keeps its existing OCR/QR behavior.
  *
  * Pure parsing helpers (parseReceiptText, parseReceiptDocument,
  * parseQrPayload and friends) are exported separately from the OCR call so
@@ -41,6 +43,11 @@ import {
 } from './receiptArbitration';
 import { offsetDocument, planTelebirrReferenceCrops } from './receiptCrops';
 import { paddleLinesToDocument, type PaddleRecognizer } from './paddleOcr';
+import {
+  refinePaddleTelebirrGlyphs,
+  refineTesseractTelebirrGlyphs,
+  resolveTelebirrZeroO,
+} from './telebirrGlyphs';
 
 export type ReceiptProvider = 'cbe' | 'telebirr';
 
@@ -60,11 +67,18 @@ export interface ReceiptOcrResult extends ReceiptParseResult {
   requiresConfirmation: boolean;
 }
 
+export interface OcrSymbol {
+  text: string;
+  bbox: { x0: number; y0: number; x1: number; y1: number };
+  confidence: number;
+}
+
 /** One OCR'd word with its position in the (preprocessed) image. */
 export interface OcrWord {
   text: string;
   bbox: { x0: number; y0: number; x1: number; y1: number };
   confidence: number;
+  symbols?: OcrSymbol[];
 }
 
 /** One OCR'd line. */
@@ -626,15 +640,26 @@ export async function extractReceiptReferenceFromPixels(
     // screenshots natively, and grayscale/stretch/nearest-upscale
     // preprocessing measurably hurt accuracy on the fixture corpus.
     const { data } = await worker.recognize(deps.encodeImage(pixels), {}, { text: true, blocks: true });
-    const lines: OcrLine[] = [];
+    const rawLines: OcrLine[] = [];
     for (const block of data.blocks ?? []) {
       for (const paragraph of block.paragraphs ?? []) {
         for (const line of paragraph.lines ?? []) {
-          lines.push({ words: line.words ?? [], bbox: line.bbox });
+          rawLines.push({ words: line.words ?? [], bbox: line.bbox });
         }
       }
     }
-    const doc: ReceiptDocument = { text: data.text, lines, width: pixels.width, height: pixels.height };
+    // Telebirr's capital O is wider than zero in the same app font. Use
+    // Tesseract's per-symbol boxes to settle that pair before either engine's
+    // candidates are scored; low-resolution or borderline glyphs abstain.
+    const glyphRefinement = refineTesseractTelebirrGlyphs(rawLines);
+    const lines = glyphRefinement.lines;
+    const tesseractTextChanged = glyphRefinement.corrections.some(
+      (correction) => correction.reference !== correction.rawReference
+    );
+    const correctedText = tesseractTextChanged
+      ? lines.map((line) => line.words.map((word) => word.text).join(' ')).join('\n')
+      : data.text;
+    const doc: ReceiptDocument = { text: correctedText, lines, width: pixels.width, height: pixels.height };
 
     // Refinement pass: re-read candidate-bearing regions from cropped
     // pixels — word crops (PSM single-word) at 2x/4x and line crops (PSM
@@ -688,7 +713,8 @@ export async function extractReceiptReferenceFromPixels(
           }
           const yCenter = (word.bbox.y0 + word.bbox.y1) / 2;
           for (const [token, count] of reads) {
-            refined.push({ token, yCenter, count });
+            const resolved = resolveTelebirrZeroO(word, token);
+            refined.push({ token: resolved ?? token, yCenter, count });
           }
         }
       } finally {
@@ -730,19 +756,30 @@ export async function extractReceiptReferenceFromPixels(
           paddleLines.push(...paddleDoc.lines);
           if (paddleDoc.text) paddleText.push(paddleDoc.text);
         }
+        const refinedPaddleLines = refinePaddleTelebirrGlyphs(paddleLines, glyphRefinement.corrections);
+        const paddleTextChanged = refinedPaddleLines.some((line, i) =>
+          line.words.some((word, j) => word.text !== paddleLines[i].words[j]?.text)
+        );
         const combined: ReceiptDocument = {
-          text: paddleText.join('\n'),
-          lines: paddleLines,
+          // Keep the original text when no glyph changed: rebuilding it from
+          // boxes can alter label proximity and therefore candidate ranking.
+          text: paddleTextChanged
+            ? refinedPaddleLines.map((line) => line.words.map((word) => word.text).join(' ')).join('\n')
+            : paddleText.join('\n'),
+          lines: refinedPaddleLines,
           width: pixels.width,
           height: pixels.height,
         };
         let paddleRanked: Candidate[] = [];
         const paddleResult = parseReceiptDocument(combined, 'telebirr', [], (r) => (paddleRanked = r));
         const tesseractEngine: EngineExtraction = { result, ranked };
+        const geometryResolved = new Set(
+          glyphRefinement.corrections.map((correction) => correction.reference)
+        );
         const arbitrated = arbitrateTelebirr(tesseractEngine, {
           result: paddleResult,
           ranked: paddleRanked,
-        });
+        }, geometryResolved);
         return {
           ...arbitrated,
           receiptLike: isReceiptLike(data.text) || isReceiptLike(combined.text),
