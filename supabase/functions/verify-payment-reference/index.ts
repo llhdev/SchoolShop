@@ -1,8 +1,8 @@
 // Pre-order, READ-ONLY payment verification for anonymous shoppers.
-// Called at checkout (per shop, after the payment-proof upload) with the
-// transaction reference the client read off the proof; checks it against
-// verify.et's reference API and returns a structured verdict. The Place
-// Order button is gated on every shop reaching 'verified'.
+// Called at checkout (per shop) with a typed reference or one read off an
+// optional uploaded proof; checks it against verify.et's reference API and
+// returns a structured verdict. Verification-enabled shops may place an order
+// only after reaching 'verified'.
 //
 // Unlike verify-order-payment this function never writes payment_claims or
 // payment_verifications — claims stay post-order and authoritative. Every
@@ -12,17 +12,16 @@
 // verify.et replays it for free.
 //
 // Credit-burn protection (verify_jwt is off — shoppers are anonymous):
-//   - the proof object must exist in the private R2 proofs bucket (only
-//     real uploads pass; legacy Supabase bucket checked as fallback),
+//   - an optional proof object must exist when supplied (R2 first, legacy
+//     Supabase fallback); typed-reference requests omit it,
 //   - a per-IP rate limit (061): 30 pre-check requests per IP per hour via
 //     public.check_rate_limit on the SHA-256-hashed IP; fails OPEN (the
 //     request is allowed and the error logged) if the RPC itself errors,
 //   - a daily cap on new pre-checks (same style as DAILY_SUBMISSION_CAP),
 //   - idempotent replays never re-call verify.et.
 //
-// Required secrets: VERIFY_ET_API_KEY. Optional: RECEIPT_MAX_AGE_HOURS
-// (default 24). SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are provided
-// automatically.
+// Required secrets: VERIFY_ET_API_KEY. SUPABASE_URL /
+// SUPABASE_SERVICE_ROLE_KEY are provided automatically.
 //
 // NOTE: verification can be stopped at runtime — see
 // platform_settings.payment_verification_enabled (migration 042) and the
@@ -45,7 +44,6 @@ import { R2_PROOFS_BUCKET, presign, r2Configured } from '../_shared/r2Sign.ts';
 const VERIFY_ET_API_KEY = Deno.env.get('VERIFY_ET_API_KEY') ?? '';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-const MAX_AGE_HOURS = Number(Deno.env.get('RECEIPT_MAX_AGE_HOURS') ?? '24') || 24;
 
 const VERIFY_ET_URL = 'https://verify.et/api/verify';
 // Legacy Supabase bucket — proofs now live in the private R2 bucket
@@ -116,7 +114,7 @@ interface PrecheckRequest {
   provider: 'cbe' | 'telebirr';
   reference: string;
   key: string;
-  proofRef: string;
+  proofRef?: string;
   items: PrecheckItem[];
 }
 
@@ -138,8 +136,9 @@ function parseBody(raw: unknown): PrecheckRequest | string {
   const key = typeof b.key === 'string' ? b.key.trim() : '';
   if (!key || key.length > 128) return 'key required (<=128 chars)';
 
-  const proofRef = typeof b.proofRef === 'string' ? b.proofRef.trim() : '';
-  if (!proofRef || proofRef.includes('..') || proofRef.startsWith('/')) return 'invalid proofRef';
+  if (b.proofRef !== undefined && typeof b.proofRef !== 'string') return 'invalid proofRef';
+  const proofRef = typeof b.proofRef === 'string' ? b.proofRef.trim() || undefined : undefined;
+  if (proofRef && (proofRef.includes('..') || proofRef.startsWith('/'))) return 'invalid proofRef';
 
   if (!Array.isArray(b.items) || b.items.length === 0) return 'items must be a non-empty array';
   const items: PrecheckItem[] = [];
@@ -321,19 +320,20 @@ Deno.serve(async (req) => {
     .maybeSingle();
   if (existing?.verdict) return json(existing.verdict);
 
-  // Proof gate: the referenced proof must actually exist (bytes discarded) —
-  // credit burn is limited to real uploads. Proofs live in the private R2
-  // bucket; fall back to the legacy Supabase bucket during the migration.
-  let proofFound = false;
-  if (r2Configured()) {
-    const res = await fetch(await presign('GET', R2_PROOFS_BUCKET, proofRef, 600));
-    proofFound = res.ok;
+  // Uploaded proofs must exist (bytes discarded). Typed-reference requests
+  // omit proofRef; the IP/daily caps and idempotency protect verify.et credits.
+  if (proofRef) {
+    let proofFound = false;
+    if (r2Configured()) {
+      const res = await fetch(await presign('GET', R2_PROOFS_BUCKET, proofRef, 600));
+      proofFound = res.ok;
+    }
+    if (!proofFound) {
+      const { error: proofError } = await supabase.storage.from(PROOFS_BUCKET).download(proofRef);
+      proofFound = !proofError;
+    }
+    if (!proofFound) return json({ error: 'proof not found' }, 400);
   }
-  if (!proofFound) {
-    const { error: proofError } = await supabase.storage.from(PROOFS_BUCKET).download(proofRef);
-    proofFound = !proofError;
-  }
-  if (!proofFound) return json({ error: 'proof not found' }, 400);
 
   // Daily cap on new pre-checks.
   const { count } = await supabase
@@ -402,7 +402,7 @@ Deno.serve(async (req) => {
     const { error } = await supabase
       .from('payment_prechecks')
       .upsert(
-        { idempotency_key: key, provider, reference, verdict: payload },
+        { idempotency_key: key, tenant_id: tenantId, provider, reference, verdict: payload },
         { onConflict: 'idempotency_key' }
       );
     if (error) console.error('precheck store failed:', error);
@@ -479,14 +479,12 @@ Deno.serve(async (req) => {
     receipt,
     merchantAccounts: tenantAccounts.map((a) => a.accountNumber),
     expectedAmount,
-    // No order exists yet — "now" is the reference point, so the receipt
-    // must be recent and not dated in the future (same semantics as the
-    // order-time check against orders.created_at).
+    // No order exists yet — "now" catches future-dated receipts. There is
+    // no maximum receipt age; the verification-era cutoff still applies.
     orderCreatedAt: new Date().toISOString(),
     // The SELECT above already handled the other_order case; the
     // authoritative claim happens post-order in verify-order-payment.
     claimOutcome: { kind: 'not_attempted' },
-    maxAgeHours: MAX_AGE_HOURS,
     verificationStartedAt: profile.payment_verification_started_at ?? null,
   });
   const checks = evaluation.checks;

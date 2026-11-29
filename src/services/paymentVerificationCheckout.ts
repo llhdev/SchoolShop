@@ -24,13 +24,12 @@ export interface VerifyPaymentReferenceArgs {
   tenantId: string;
   provider: 'cbe' | 'telebirr';
   reference: string;
-  /** Idempotency key — stable per (proof, reference text) so verify.et bills
-   *  a retry of the same reference for free. */
+  /** Idempotency key — stable per (optional proof, reference text) so
+   *  verify.et bills a retry of the same reference for free. */
   key: string;
-  /** Bare proof object key returned by uploadPaymentProof (private R2 proofs
-   *  bucket; legacy orders reference the Supabase payment-proofs-private
-   *  bucket — readers fall back automatically). */
-  proofRef: string;
+  /** Optional bare proof object key returned by uploadPaymentProof. Typed-
+   *  reference checkout omits it; when present, the server checks it exists. */
+  proofRef?: string;
   items: VerificationItem[];
 }
 

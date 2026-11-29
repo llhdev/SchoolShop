@@ -211,7 +211,6 @@ export interface CompleteAttemptInput {
   receipt: ParsedReceipt;
   payload: unknown;
   requestId: string | null;
-  maxAgeHours: number;
 }
 
 const LIFECYCLE = ['pending', 'received', 'paid', 'on_the_way', 'completed'] as const;
@@ -321,8 +320,7 @@ export async function autoPayVerifiedItems(
 
 /** Evaluate a completed receipt, claim when clean, persist, sync Telegram. */
 export async function completeAttempt(input: CompleteAttemptInput): Promise<string> {
-  const { supabase, botToken, order, tenantId, profile, attempt, receipt, payload, requestId, maxAgeHours } =
-    input;
+  const { supabase, botToken, order, tenantId, profile, attempt, receipt, payload, requestId } = input;
 
   const merchantAccounts = (Array.isArray(profile.bank_accounts) ? profile.bank_accounts : [])
     .map((a) => (a as { account_number?: string })?.account_number ?? '')
@@ -332,7 +330,6 @@ export async function completeAttempt(input: CompleteAttemptInput): Promise<stri
     merchantAccounts,
     expectedAmount: attempt.expected_amount ?? 0,
     orderCreatedAt: order.created_at,
-    maxAgeHours,
     verificationStartedAt: profile.payment_verification_started_at ?? null,
   };
 

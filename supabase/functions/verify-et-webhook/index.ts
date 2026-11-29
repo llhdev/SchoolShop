@@ -7,8 +7,7 @@
 // Idempotent: duplicate deliveries find the attempt already final and are
 // acknowledged without re-editing.
 //
-// Required secrets: VERIFY_ET_WEBHOOK_SECRET, TELEGRAM_BOT_TOKEN. Optional:
-// RECEIPT_MAX_AGE_HOURS (default 24).
+// Required secrets: VERIFY_ET_WEBHOOK_SECRET, TELEGRAM_BOT_TOKEN.
 // SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are provided automatically.
 //
 // NOTE: verification can be stopped at runtime — see
@@ -26,7 +25,6 @@ const WEBHOOK_SECRET = Deno.env.get('VERIFY_ET_WEBHOOK_SECRET') ?? '';
 const BOT_TOKEN = Deno.env.get('TELEGRAM_BOT_TOKEN') ?? '';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-const MAX_AGE_HOURS = Number(Deno.env.get('RECEIPT_MAX_AGE_HOURS') ?? '24') || 24;
 
 const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
@@ -193,7 +191,6 @@ Deno.serve(async (req) => {
     receipt,
     payload,
     requestId,
-    maxAgeHours: MAX_AGE_HOURS,
   });
 
   return json({ status: overall });

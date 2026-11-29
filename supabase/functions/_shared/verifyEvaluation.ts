@@ -182,7 +182,6 @@ export interface EvaluationInput {
   expectedAmount: number;
   orderCreatedAt: string;
   claimOutcome: ClaimOutcome;
-  maxAgeHours: number;
   /** When the shop's payment verification era started
    *  (profiles.payment_verification_started_at, 069 — already stamped with
    *  the 30-minute grace). Receipts dated before it hard-fail: the claims
@@ -217,8 +216,7 @@ export function matchMaskedAccounts(mask: string, merchantNorms: string[]): stri
 }
 
 export function evaluateChecks(input: EvaluationInput): Evaluation {
-  const { receipt, merchantAccounts, expectedAmount, orderCreatedAt, claimOutcome, maxAgeHours } =
-    input;
+  const { receipt, merchantAccounts, expectedAmount, orderCreatedAt, claimOutcome } = input;
   const verificationStartedAt = input.verificationStartedAt ?? null;
   const checks: Record<string, CheckResult> = {};
   const merchantNorms = merchantAccounts.map(normalizeAccount).filter(Boolean);
@@ -360,7 +358,7 @@ export function evaluateChecks(input: EvaluationInput): Evaluation {
       break;
   }
 
-  // 5. Receipt ownership / recency ---------------------------------------------
+  // 5. Receipt date sanity (no maximum age) -------------------------------------
   if (!receipt.transactionDate) {
     checks.receiptOwnership = {
       result: 'review',
@@ -376,15 +374,10 @@ export function evaluateChecks(input: EvaluationInput): Evaluation {
       };
     } else if (txn.getTime() > ordered.getTime() + 10 * 60 * 1000) {
       checks.receiptOwnership = { result: 'review', reason: 'receipt is dated after the order' };
-    } else if (ordered.getTime() - txn.getTime() > maxAgeHours * 3600 * 1000) {
-      checks.receiptOwnership = {
-        result: 'review',
-        reason: `receipt is older than ${maxAgeHours}h before the order`,
-      };
     } else {
       checks.receiptOwnership = {
         result: 'pass',
-        reason: receipt.payer ? `recent receipt · payer: ${receipt.payer}` : 'recent receipt',
+        reason: receipt.payer ? `receipt date accepted · payer: ${receipt.payer}` : 'receipt date accepted',
       };
     }
   }
@@ -394,8 +387,7 @@ export function evaluateChecks(input: EvaluationInput): Evaluation {
   // the claims ledger has no record of that era, so reuse of an old
   // transaction is undetectable. Only a positively dated receipt can fail
   // this — missing/unreadable dates stay a soft 'review' in receiptOwnership
-  // above (we don't know they're old). In-era receipts keep the recency
-  // rules unchanged.
+  // above (we don't know they're old). In-era receipts have no age limit.
   if (verificationStartedAt && receipt.transactionDate) {
     const txn = new Date(receipt.transactionDate);
     const eraStart = new Date(verificationStartedAt);

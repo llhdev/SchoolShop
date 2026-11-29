@@ -5,8 +5,8 @@
 // same check, scoped to their branch's line items.
 // The reference is looked up on verify.et synchronously and run through the
 // same evaluateChecks rules as the automatic path (provider confirmation,
-// recipient, exact amount, recency, 069 verification-era cutoff) plus the
-// payment_claims ledger for prior use.
+// recipient, exact amount, date sanity, 069 verification-era cutoff) plus
+// the payment_claims ledger for prior use.
 //
 // On a fully clean pass the function does everything the staff would
 // otherwise do by hand, in one shot:
@@ -38,8 +38,8 @@
 // the requested tenant (their effective tenant).
 //
 // Required secrets: VERIFY_ET_API_KEY. Optional: TELEGRAM_BOT_TOKEN (the
-// Telegram flip is skipped without it), RECEIPT_MAX_AGE_HOURS (default 24).
-// SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are provided automatically.
+// Telegram flip is skipped without it). SUPABASE_URL /
+// SUPABASE_SERVICE_ROLE_KEY are provided automatically.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.112.3';
 import {
@@ -67,7 +67,6 @@ const VERIFY_ET_API_KEY = Deno.env.get('VERIFY_ET_API_KEY') ?? '';
 const BOT_TOKEN = Deno.env.get('TELEGRAM_BOT_TOKEN') ?? '';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-const MAX_AGE_HOURS = Number(Deno.env.get('RECEIPT_MAX_AGE_HOURS') ?? '24') || 24;
 
 const VERIFY_ET_URL = 'https://verify.et/api/verify';
 
@@ -475,7 +474,6 @@ Deno.serve(async (req) => {
     expectedAmount,
     orderCreatedAt: order.created_at as string,
     claimOutcome: claim ? { kind: 'same_order' } : { kind: 'not_attempted' },
-    maxAgeHours: MAX_AGE_HOURS,
     verificationStartedAt: tenantProfile.payment_verification_started_at ?? null,
   });
 

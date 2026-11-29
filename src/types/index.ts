@@ -183,9 +183,8 @@ export interface Order {
   /** Per-item statuses, keyed by "productId:selectedImageIndex" (migration 022).
    *  Items without an entry fall back to the order-level `status`. */
   itemStatuses?: Record<string, string>;
-  /** Soft-launch verification warning passes, keyed by tenant owner id
-   *  (migration 056): the payment could not be confirmed at checkout, so staff
-   *  should eyeball the proof before marking paid. */
+  /** Legacy verification warning orders, keyed by tenant owner id (056).
+   *  New orders never carry these (078); existing ones still need staff review. */
   paymentWarnings?: Record<string, PaymentWarning>;
   /** Why a line was cancelled, keyed by the same line key as itemStatuses
    *  (migration 072 — the reason is required at cancel time; 'Other' carries

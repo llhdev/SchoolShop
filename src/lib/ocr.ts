@@ -22,6 +22,10 @@
  *   3. A refinement pass: candidate-bearing lines are cropped, upscaled 3x
  *      (bilinear) and re-read with an alphanumeric whitelist and single-line
  *      segmentation, fixing the 0/O, 1/I, 5/S misreads full-page OCR makes.
+ *   4. Telebirr only: layout-specific reference regions are read independently
+ *      by PP-OCRv5. Exact engine agreement may auto-verify; a single-engine
+ *      value requires shopper confirmation and conflicting values stay manual.
+ *      CBE keeps its existing OCR/QR behavior.
  *
  * Pure parsing helpers (parseReceiptText, parseReceiptDocument,
  * parseQrPayload and friends) are exported separately from the OCR call so
@@ -29,6 +33,14 @@
  * which runs the whole pipeline against the fixture corpus in
  * scripts/receipt-fixtures/.
  */
+
+import {
+  arbitrateTelebirr,
+  type EngineExtraction,
+  type ReceiptExtractionSource,
+} from './receiptArbitration';
+import { offsetDocument, planTelebirrReferenceCrops } from './receiptCrops';
+import { paddleLinesToDocument, type PaddleRecognizer } from './paddleOcr';
 
 export type ReceiptProvider = 'cbe' | 'telebirr';
 
@@ -42,6 +54,10 @@ export interface ReceiptOcrResult extends ReceiptParseResult {
    *  the shopper uploaded a random image, not a payment receipt. */
   receiptLike: boolean;
   rawText: string;
+  /** QR and two-engine agreement can auto-verify. A single OCR engine only
+   *  prefills the editable field; the shopper confirms it with the Verify tap. */
+  source: ReceiptExtractionSource;
+  requiresConfirmation: boolean;
 }
 
 /** One OCR'd word with its position in the (preprocessed) image. */
@@ -512,6 +528,9 @@ export interface OcrDeps {
   createWorker: () => Promise<OcrWorkerLike>;
   /** Encode pixels for the worker: PNG data URI on web, Buffer in Node. */
   encodeImage: (pixels: Pixels) => unknown;
+  /** PP-OCR is injected too, keeping Node-only ONNX code out of the web bundle. */
+  createPaddleRecognizer?: () => Promise<PaddleRecognizer>;
+  encodePaddleImage?: (pixels: Pixels) => Promise<ArrayBuffer>;
   /** Optional introspection hook (used by scripts/debug-receipt-ocr.mjs). */
   debug?: (info: { text: string; lines: OcrLine[]; refined: RefinedToken[]; ranked: Candidate[] }) => void;
 }
@@ -596,7 +615,7 @@ export async function extractReceiptReferenceFromPixels(
       if (fromQr.provider === 'cbe' && !STRONG_SHAPES.cbe.test(fromQr.reference)) {
         qrCbeReceiptId = fromQr;
       } else {
-        return { ...fromQr, receiptLike: true, rawText: '' };
+        return { ...fromQr, receiptLike: true, rawText: '', source: 'qr', requiresConfirmation: false };
       }
     }
   }
@@ -683,6 +702,67 @@ export async function extractReceiptReferenceFromPixels(
     const result = parseReceiptDocument(doc, providerHint, refined, (r) => (ranked = r));
     deps.debug?.({ text: data.text, lines, refined, ranked });
 
+    const telebirrEvidence =
+      result.provider === 'telebirr' ||
+      providerHint === 'telebirr' ||
+      detectProvider(data.text) === 'telebirr' ||
+      ranked.some((candidate) => candidate.provider === 'telebirr' && STRONG_SHAPES.telebirr.test(candidate.reference));
+    if (telebirrEvidence && deps.createPaddleRecognizer && deps.encodePaddleImage) {
+      let paddle: PaddleRecognizer | undefined;
+      try {
+        paddle = await deps.createPaddleRecognizer();
+        const regions = planTelebirrReferenceCrops(doc);
+        const crops = regions.length > 0 ? regions : [{
+          kind: 'candidate' as const,
+          box: { x0: 0, y0: 0, x1: pixels.width, y1: pixels.height },
+        }];
+        const paddleLines: OcrLine[] = [];
+        const paddleText: string[] = [];
+        for (const region of crops.slice(0, 3)) {
+          const crop = cropPixels(pixels.data, pixels.width, pixels.height, region.box);
+          const recognized = await paddle.recognize(await deps.encodePaddleImage(crop));
+          const paddleDoc = offsetDocument(
+            paddleLinesToDocument(recognized, crop.width, crop.height),
+            { x: region.box.x0, y: region.box.y0 },
+            pixels.width,
+            pixels.height
+          );
+          paddleLines.push(...paddleDoc.lines);
+          if (paddleDoc.text) paddleText.push(paddleDoc.text);
+        }
+        const combined: ReceiptDocument = {
+          text: paddleText.join('\n'),
+          lines: paddleLines,
+          width: pixels.width,
+          height: pixels.height,
+        };
+        let paddleRanked: Candidate[] = [];
+        const paddleResult = parseReceiptDocument(combined, 'telebirr', [], (r) => (paddleRanked = r));
+        const tesseractEngine: EngineExtraction = { result, ranked };
+        const arbitrated = arbitrateTelebirr(tesseractEngine, {
+          result: paddleResult,
+          ranked: paddleRanked,
+        });
+        return {
+          ...arbitrated,
+          receiptLike: isReceiptLike(data.text) || isReceiptLike(combined.text),
+          rawText: data.text,
+        };
+      } catch {
+        // A second-engine load/inference failure must never invent certainty:
+        // retain any Tesseract prefill but make the shopper confirm it.
+        return {
+          ...result,
+          source: result.reference ? 'tesseract' : 'none',
+          requiresConfirmation: Boolean(result.reference),
+          receiptLike: isReceiptLike(data.text),
+          rawText: data.text,
+        };
+      } finally {
+        await paddle?.destroy();
+      }
+    }
+
     // An FT reference found by OCR beats the QR's Receipt ID; the Receipt ID
     // goes out only when no FT was found anywhere on the receipt (an order
     // placed with it still beats nothing — finance can correct it manually).
@@ -690,13 +770,15 @@ export async function extractReceiptReferenceFromPixels(
       qrCbeReceiptId &&
       !(result.provider === 'cbe' && result.reference && STRONG_SHAPES.cbe.test(result.reference))
     ) {
-      return { ...qrCbeReceiptId, receiptLike: true, rawText: data.text };
+      return { ...qrCbeReceiptId, receiptLike: true, rawText: data.text, source: 'qr', requiresConfirmation: false };
     }
 
     return {
       ...result,
       receiptLike: isReceiptLike(data.text),
       rawText: data.text,
+      source: result.reference ? 'tesseract' : 'none',
+      requiresConfirmation: false,
     };
   } finally {
     if ('terminate' in worker && typeof worker.terminate === 'function') {
@@ -735,6 +817,23 @@ function pixelsToDataUri(pixels: Pixels): string {
   return canvas.toDataURL('image/png');
 }
 
+function pixelsToPngBytes(pixels: Pixels): Promise<ArrayBuffer> {
+  const canvas = document.createElement('canvas');
+  canvas.width = pixels.width;
+  canvas.height = pixels.height;
+  const ctx = canvas.getContext('2d')!;
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels.data), pixels.width, pixels.height), 0, 0);
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error('Could not encode receipt crop'));
+        return;
+      }
+      void blob.arrayBuffer().then(resolve, reject);
+    }, 'image/png');
+  });
+}
+
 /**
  * Web entry point: read a receipt screenshot (data URI) and extract the
  * provider and transaction reference. See extractReceiptReferenceFromPixels.
@@ -750,6 +849,9 @@ export async function extractReceiptReference(
   return extractReceiptReferenceFromPixels(pixels, providerHint, {
     jsQR,
     encodeImage: pixelsToDataUri,
+    encodePaddleImage: pixelsToPngBytes,
+    createPaddleRecognizer: async () =>
+      (await import('./paddleOcr')).createWebPaddleRecognizer(),
     createWorker: () =>
       createWorker('eng', OEM.LSTM_ONLY, {
         workerPath: WORKER_PATH,

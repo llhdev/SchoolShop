@@ -7,13 +7,12 @@
 // Per merchant: payment completed · correct recipient (exact account match
 // only — masked digits are never sufficient) · exact amount (items + delivery
 // fee) · not previously claimed (atomic claim, only for fully passing
-// payments) · receipt recency. Results land in payment_verifications (one row
-// per attempt, full history) and a verified verdict flips the payment line of
-// the merchant's Telegram order message in place (no separate message).
+// payments) · receipt date sanity (no maximum age). Results land in
+// payment_verifications (one row per attempt, full history) and a verified
+// verdict flips the merchant's Telegram order message in place.
 //
 // Required secrets: VERIFY_ET_API_KEY, VERIFY_FUNCTION_SECRET,
-// TELEGRAM_BOT_TOKEN (already used by telegram-order-notify). Optional:
-// RECEIPT_MAX_AGE_HOURS (default 24).
+// TELEGRAM_BOT_TOKEN (already used by telegram-order-notify).
 // SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are provided automatically.
 //
 // NOTE: verification can be stopped at runtime — see
@@ -33,7 +32,6 @@ const INTERNAL_TOKEN = Deno.env.get('VERIFY_FUNCTION_SECRET') ?? '';
 const BOT_TOKEN = Deno.env.get('TELEGRAM_BOT_TOKEN') ?? '';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-const MAX_AGE_HOURS = Number(Deno.env.get('RECEIPT_MAX_AGE_HOURS') ?? '24') || 24;
 
 const VERIFY_ET_URL = 'https://verify.et/api/verify';
 const WEBHOOK_URL = `${SUPABASE_URL}/functions/v1/verify-et-webhook`;
@@ -216,7 +214,7 @@ async function verifyTenantSlice(
     payment_references: Record<string, { provider?: string; reference?: string; key?: string }>;
   },
   tenantId: string,
-  proofRef: string,
+  proofRef: string | undefined,
   profile: TenantProfile
 ): Promise<string> {
   // Attempt management: short-circuit verified, skip in-flight, otherwise
@@ -276,10 +274,12 @@ async function verifyTenantSlice(
       );
       const suffix = cbeSuffixFor(refEntry.provider, refEntry.reference, tenantAccounts);
       submission = await submitReferenceToVerifyEt(refEntry.provider, refEntry.reference, refEntry.key, suffix);
-    } else {
+    } else if (proofRef) {
       const image = await fetchProofBytes(proofRef);
       const idempotencyKey = `order-${order.id}-${tenantId}-${attemptNo}-${basename(proofRef)}`.slice(0, 255);
       submission = await submitToVerifyEt(image, idempotencyKey);
+    } else {
+      throw new Error('order has neither a payment reference nor a proof');
     }
 
     if (submission.error && !submission.requestId) {
@@ -331,7 +331,6 @@ async function verifyTenantSlice(
       receipt,
       payload,
       requestId: submission.requestId,
-      maxAgeHours: MAX_AGE_HOURS,
     });
   } catch (error) {
     console.error(`verification for ${order.id}/${tenantId} threw:`, error);
@@ -396,8 +395,9 @@ Deno.serve(async (req) => {
   if (orderError || !order) return json({ error: 'order not found' }, 404);
 
   const proofs = (order.payment_proofs ?? {}) as Record<string, string>;
-  const tenantIds = Object.keys(proofs);
-  if (tenantIds.length === 0) return json({ results: {}, reason: 'no proofs' });
+  const references = (order.payment_references ?? {}) as Record<string, unknown>;
+  const tenantIds = [...new Set([...Object.keys(proofs), ...Object.keys(references)])];
+  if (tenantIds.length === 0) return json({ results: {}, reason: 'no payment references or proofs' });
 
   const { data: profiles } = await supabase
     .from('profiles')

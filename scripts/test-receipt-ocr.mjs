@@ -3,9 +3,10 @@
 // real-world payment screenshot; manifest.json (generated from the original
 // NOTES.txt ground truth, QR-decoded values treated as authoritative) says
 // which provider + reference each must yield. Entries may list
-// altReferences — alternative identifiers for the same transaction. For
-// telebirr those are OCR-ambiguity variants, equally valid. For CBE the
-// altReference is the modern mbreciept Receipt ID, which verify.et does NOT
+// altReferences — alternative identifiers for the same transaction. Telebirr
+// OCR-confusion variants are NOT accepted as exact IDs and remain only as
+// legacy manifest documentation. For CBE the altReference is the modern
+// mbreciept Receipt ID, which verify.et does NOT
 // resolve (prod: 4/4 not_found — only the legacy FT reference works), so a
 // Receipt ID is accepted only as a last resort and every acceptance is
 // flagged with a WARN line: the fixture's FT should have been extracted.
@@ -23,27 +24,24 @@
 import { createWorker, OEM } from 'tesseract.js';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import path from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
-import ts from 'typescript';
+import { fileURLToPath } from 'url';
 import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
 import jsQR from 'jsqr';
+import {
+  bufferToArrayBuffer,
+  compileReceiptModules,
+  createSharedNodePaddleRecognizer,
+} from './receipt-ocr-runtime.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURES = path.join(ROOT, 'scripts', 'receipt-fixtures');
 const OCR_CACHE = path.join(ROOT, '.tmp-audit', 'test-ocr-cache');
 const useOcrCache = process.argv.includes('--ocr-cache');
 
-// Compile src/lib/ocr.ts (self-contained TS) to ESM so the code under test
-// is exactly what the app ships.
-const ocrSource = readFileSync(path.join(ROOT, 'src', 'lib', 'ocr.ts'), 'utf8');
-const compiled = ts.transpileModule(ocrSource, {
-  compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
-}).outputText;
-mkdirSync(path.join(ROOT, '.tmp-audit'), { recursive: true });
-const compiledPath = path.join(ROOT, '.tmp-audit', 'ocr.compiled.mjs');
-writeFileSync(compiledPath, compiled);
-const ocr = await import(pathToFileURL(compiledPath).href);
+// Compile the real extractor and its crop/arbitration modules so the code
+// under test is exactly what the app ships.
+const { ocr } = await compileReceiptModules();
 
 const manifest = JSON.parse(readFileSync(path.join(FIXTURES, 'manifest.json'), 'utf8'));
 
@@ -54,6 +52,7 @@ const worker = await createWorker('eng', OEM.LSTM_ONLY, {
   cacheMethod: 'none',
   gzip: true,
 });
+const paddle = await createSharedNodePaddleRecognizer();
 
 const encodeImage = (px) => {
   const png = new PNG({ width: px.width, height: px.height });
@@ -63,6 +62,9 @@ const encodeImage = (px) => {
 
 let pass = 0;
 let fail = 0;
+let manual = 0;
+let autoExact = 0;
+let wrongAuto = 0;
 const failures = [];
 const warnings = [];
 
@@ -93,6 +95,8 @@ for (const entry of manifest) {
     jsQR,
     createWorker: () => Promise.resolve(workerLike),
     encodeImage,
+    createPaddleRecognizer: paddle.createRecognizer,
+    encodePaddleImage: async (px) => bufferToArrayBuffer(encodeImage(px)),
   });
 
   const accepted = [entry.reference, ...(entry.altReferences ?? [])].map((r) => r.toUpperCase());
@@ -100,39 +104,48 @@ for (const entry of manifest) {
   const alts = (entry.altReferences ?? []).map((r) => r.toUpperCase());
   const got = (result.reference ?? '').toUpperCase();
   const okProvider = result.provider === entry.provider;
-  let okReference = false;
+  let okReference = got === primary;
   let warn = null;
-  if (got === primary) {
-    okReference = true;
-  } else if (alts.includes(got) && entry.provider !== 'cbe') {
-    okReference = true; // telebirr alts are OCR-ambiguity variants, equally valid
-  } else if (alts.includes(got)) {
-    // CBE: a Receipt ID is the last-resort fallback (verify.et doesn't
-    // resolve it). Accept, but flag it — the fixture's FT should normally
-    // have won, so this pinpoints fixtures whose FT isn't readable.
+  // Telebirr confusion variants are NOT exact transaction IDs. CBE's modern
+  // Receipt ID remains a warned last-resort fallback for legacy behavior.
+  if (!okReference && entry.provider === 'cbe' && alts.includes(got)) {
     okReference = true;
     warn = `returned Receipt ID ${result.reference} — FT ${entry.reference} was not extracted`;
   }
-  const ok = okProvider && okReference && result.receiptLike;
-  if (ok) {
+  const exact = okProvider && okReference && result.receiptLike;
+  if (exact) {
     pass++;
-    console.log(`ok   ${entry.file}  -> ${result.provider}:${result.reference}`);
+    if (result.requiresConfirmation) manual++;
+    else autoExact++;
+    console.log(
+      `ok   ${entry.file}  -> ${result.provider}:${result.reference} ` +
+        `${result.source}${result.requiresConfirmation ? ' (shopper confirms)' : ' (auto)'}`
+    );
     if (warn) {
       warnings.push(`${entry.file}: ${warn}`);
       console.log(`WARN ${entry.file}  ${warn}`);
     }
+  } else if (entry.provider === 'telebirr' && !got) {
+    manual++;
+    console.log(`SAFE ${entry.file}  -> manual entry (no guessed reference; source=${result.source})`);
   } else {
     fail++;
+    if (got && !result.requiresConfirmation) wrongAuto++;
     failures.push(entry.file);
     console.log(
       `FAIL ${entry.file}  expected ${entry.provider}:${accepted.join('|')} ` +
-        `got ${result.provider ?? '?'}:${result.reference ?? '?'} receiptLike=${result.receiptLike}`
+        `got ${result.provider ?? '?'}:${result.reference ?? '?'} source=${result.source} ` +
+        `requiresConfirmation=${result.requiresConfirmation}`
     );
   }
 }
 
 await worker.terminate();
-console.log(`\n${pass}/${manifest.length} passed`);
+await paddle.destroy();
+console.log(
+  `\n${pass}/${manifest.length} exact references; ${autoExact} automatic exact, ` +
+    `${manual} shopper/manual outcomes, ${wrongAuto} wrong automatic, ${fail} unsafe/wrong`
+);
 if (warnings.length > 0) {
   console.log(`\n${warnings.length} CBE fixture(s) fell back to the Receipt ID (FT not extracted):`);
   for (const w of warnings) console.log(`  ${w}`);

@@ -19,7 +19,11 @@
 // Run: node scripts/test-verify-evaluation.mjs
 
 import assert from 'node:assert/strict';
-import { extractResultItem, parseReceipt } from '../supabase/functions/_shared/verifyEvaluation.ts';
+import {
+  evaluateChecks,
+  extractResultItem,
+  parseReceipt,
+} from '../supabase/functions/_shared/verifyEvaluation.ts';
 
 let passed = 0;
 let failed = 0;
@@ -263,6 +267,47 @@ test('empty/garbage item returns all-null fields safely', () => {
   assert.equal(receipt.verified, false);
   assert.equal(receipt.processing, true);
   assert.equal(receipt.settlementMatch, null);
+});
+
+console.log('\nevaluateChecks — receipt date policy');
+
+function evaluateDate(transactionDate, verificationStartedAt) {
+  return evaluateChecks({
+    receipt: {
+      provider: 'telebirr',
+      reference: 'CHABC12345',
+      paidAmount: 300,
+      receiverAccount: '2519****3463',
+      payer: 'PAYER NAME',
+      transactionDate,
+      verified: true,
+      processing: false,
+      settlementMatch: null,
+    },
+    merchantAccounts: ['251900003463'],
+    expectedAmount: 300,
+    orderCreatedAt: '2026-11-29T12:00:00.000Z',
+    claimOutcome: { kind: 'not_attempted' },
+    verificationStartedAt,
+  });
+}
+
+test('an in-era receipt has no 24-hour or other maximum-age limit', () => {
+  const evaluation = evaluateDate('2020-01-01T00:00:00.000Z', '2019-01-01T00:00:00.000Z');
+  assert.equal(evaluation.checks.receiptOwnership.result, 'pass');
+  assert.equal(evaluation.overall, 'verified');
+});
+
+test('a transfer before the verification era still hard-fails', () => {
+  const evaluation = evaluateDate('2026-10-31T23:59:59.000Z', '2026-11-01T00:00:00.000Z');
+  assert.equal(evaluation.checks.verificationEra.result, 'fail');
+  assert.equal(evaluation.overall, 'failed');
+});
+
+test('a future-dated receipt still requires review', () => {
+  const evaluation = evaluateDate('2026-12-01T00:00:00.000Z', '2019-01-01T00:00:00.000Z');
+  assert.equal(evaluation.checks.receiptOwnership.result, 'review');
+  assert.equal(evaluation.overall, 'needs_review');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
